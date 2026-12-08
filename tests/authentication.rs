@@ -1825,6 +1825,17 @@ async fn validate_checks_credentials_on_a_route_without_a_session() {
                             .map_or_else(|| "invalid".into(), |user| format!("valid:{}", user.email)))
                     },
                 );
+                route
+                    .post(
+                        "/reconfirm",
+                        async |auth: Auth<User>, Valid(form): Valid<Login>| -> laravel::Result<String> {
+                            Ok(auth
+                                .validate(&form.email, &form.password)
+                                .await?
+                                .map_or_else(|| "invalid".into(), |user| format!("valid:{}", user.email)))
+                        },
+                    )
+                    .middleware(Authenticate::via::<EmailTokens>());
                 route.post(
                     "/attempt",
                     async |auth: Auth<User>, Valid(form): Valid<Login>| -> laravel::Result<String> {
@@ -1856,12 +1867,41 @@ async fn validate_checks_credentials_on_a_route_without_a_session() {
         .assert_ok()
         .assert_see("invalid");
 
+    app.post("/api/reconfirm")
+        .header("authorization", "Bearer taylor@example.com")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": false }))
+        .await
+        .assert_ok()
+        .assert_see("valid:taylor@example.com");
+
     app.post("/api/attempt")
         .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": false }))
         .await
         .assert_internal_server_error()
         .assert_see("needs a session guard")
         .assert_see("this route has no session");
+}
+
+#[tokio::test]
+async fn request_guard_routes_do_not_resolve_the_session_provider_until_validate() {
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_auth(|auth, _| {
+            auth.session::<Members>();
+        })
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/me", async |member: Authenticated<Member>| member.id.to_string());
+            });
+        })
+        .create();
+    let member = Member {
+        id: 42,
+        password: None,
+        remember_token: None,
+    };
+
+    app.get("/api/me").acting_as(&member).await.assert_ok().assert_see("42");
 }
 
 #[tokio::test]
