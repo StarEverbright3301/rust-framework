@@ -1809,3 +1809,76 @@ async fn broadcast_channel_with_authenticated_user_denies_guests_with_403_even_w
         .await
         .assert_forbidden();
 }
+
+#[tokio::test]
+async fn validate_checks_credentials_on_a_route_without_a_session() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post(
+                    "/validate",
+                    async |auth: Auth<User>, Valid(form): Valid<Login>| -> laravel::Result<String> {
+                        Ok(auth
+                            .validate(&form.email, &form.password)
+                            .await?
+                            .map_or_else(|| "invalid".into(), |user| format!("valid:{}", user.email)))
+                    },
+                );
+                route.post(
+                    "/attempt",
+                    async |auth: Auth<User>, Valid(form): Valid<Login>| -> laravel::Result<String> {
+                        let user = auth.attempt(&form.email, &form.password).await?;
+                        Ok(user.email)
+                    },
+                );
+            });
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+
+    app.post("/api/validate")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": false }))
+        .await
+        .assert_ok()
+        .assert_see("valid:taylor@example.com");
+
+    app.post("/api/validate")
+        .form(json!({ "email": "taylor@example.com", "password": "wrong-password", "remember": false }))
+        .await
+        .assert_ok()
+        .assert_see("invalid");
+
+    app.post("/api/validate")
+        .form(json!({ "email": "nobody@example.com", "password": "secret-password", "remember": false }))
+        .await
+        .assert_ok()
+        .assert_see("invalid");
+
+    app.post("/api/attempt")
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password", "remember": false }))
+        .await
+        .assert_internal_server_error()
+        .assert_see("needs a session guard")
+        .assert_see("this route has no session");
+}
+
+#[tokio::test]
+async fn reading_the_user_without_a_request_guard_or_session_fails() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.get("/stateless-user", async |auth: Auth<User>| -> laravel::Result<String> {
+                    Ok(auth.user().await?.map_or_else(String::new, |user| user.email))
+                });
+            });
+        })
+        .create();
+
+    app.get("/api/stateless-user")
+        .await
+        .assert_internal_server_error()
+        .assert_see("this route has no request guard and no session");
+}

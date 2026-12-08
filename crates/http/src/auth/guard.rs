@@ -182,7 +182,9 @@ impl AuthCache {
 pub struct Auth<U: Authenticatable>(Arc<State<U>>);
 
 struct State<U: Authenticatable> {
+    provider: Option<Arc<dyn Provider<U>>>,
     session: Option<Stateful<U>>,
+    has_request_user: bool,
     current: Mutex<Current<U>>,
 }
 
@@ -338,11 +340,19 @@ impl<U: Authenticatable> Auth<U> {
         let registry = services.resolve::<Registry>().await?;
         let preset = extensions.get::<RequestUser<U>>().map(|user| user.0.clone());
 
-        // A request guard's user needs neither the session guard nor a session...
-        let session = match (registry.find::<U>(), extensions.get::<Session>()) {
-            (Some(definition), Some(session)) => Some(Stateful {
+        // A request guard's user needs neither the session guard nor a session, and `Auth::validate`
+        // only needs the session guard's provider (no session required).
+        let definition = registry.find::<U>();
+        let provider = match definition {
+            Some(definition) => Some((definition.provider)(services).await?),
+            None if preset.is_some() => None,
+            None => return Err(super::no_session_guard::<U>()),
+        };
+
+        let session = match (&provider, extensions.get::<Session>()) {
+            (Some(provider), Some(session)) => Some(Stateful {
                 encrypter: crate::crypt::of_request(extensions)?,
-                provider: (definition.provider)(services).await?,
+                provider: Arc::clone(provider),
                 session: session.clone(),
                 cookies: extensions.get::<QueuedCookies>().cloned(),
                 remembered: extensions
@@ -351,18 +361,15 @@ impl<U: Authenticatable> Auth<U> {
                     .and_then(|_| crate::cookie::parse(headers).find(|cookie| cookie.name() == COOKIE))
                     .and_then(|cookie| serde_json::from_str(cookie.value()).ok()),
             }),
-            _ if preset.is_some() => None,
-            (None, _) => return Err(super::no_session_guard::<U>()),
-            (Some(_), None) => {
-                return Err(crate::error::fail(
-                    "can't authenticate the user: this route has no request guard and no session; add \
-                     `Authenticate::via::<G>()` to the route, or move it to the `web` group",
-                ));
-            }
+            _ => None,
         };
 
+        let has_request_user = preset.is_some();
+
         Ok(Self(Arc::new(State {
+            provider,
             session,
+            has_request_user,
             current: Mutex::new(Current {
                 user: preset.map_or(Loaded::NotYet, |user| Loaded::User(Arc::new(user))),
                 remember_token: None,
@@ -447,10 +454,9 @@ impl<U: Authenticatable> Auth<U> {
     /// # Errors
     ///
     /// Fails when the provider fails, or when the new hash can't be created or stored. Fails with
-    /// a `500` when the request has no session guard for `U`, such as on a route without a session
-    /// or a route whose user came from a [`RequestGuard`](super::RequestGuard).
+    /// a `500` when the request has no session guard for `U`.
     pub async fn validate(&self, login: &str, password: &Password) -> Result<Option<U>> {
-        let provider = &self.stateful("validate")?.provider;
+        let provider = self.provider()?;
         let user = provider.find_for_login(login).await?;
         let matches = hash::check_login(password.as_str(), user.as_ref().and_then(U::auth_password)).await;
         let Some(user) = user.filter(|_| matches) else {
@@ -637,6 +643,8 @@ impl<U: Authenticatable> Auth<U> {
     }
 
     async fn attempt_login(&self, login: &str, password: &Password, remember: bool) -> Result<U> {
+        self.stateful("attempt")?;
+
         let Some(user) = self.validate(login, password).await? else {
             return Err(InvalidInput::new().with(U::LOGIN_FIELD, FAILED).into());
         };
@@ -650,7 +658,10 @@ impl<U: Authenticatable> Auth<U> {
     /// cookie with a stale password fingerprint logs nobody in, and `load` removes it.
     async fn load(&self) -> Result<Option<U>> {
         let Some(state) = &self.0.session else {
-            return Ok(None);
+            return Err(crate::error::fail(
+                "can't authenticate the user: this route has no request guard and no session; add \
+                 `Authenticate::via::<G>()` to the route, or move it to the `web` group",
+            ));
         };
 
         if let Some(stored) = state.session.get::<Stored<U::Id>>(SESSION_KEY) {
@@ -740,14 +751,28 @@ impl<U: Authenticatable> Auth<U> {
         }
     }
 
+    /// The session guard's user provider, for methods like [`validate`](Self::validate) that don't
+    /// need a session.
+    fn provider(&self) -> Result<&Arc<dyn Provider<U>>> {
+        self.0.provider.as_ref().ok_or_else(super::no_session_guard::<U>)
+    }
+
     /// The session guard's parts, for a method that needs them.
     fn stateful(&self, method: &str) -> Result<&Stateful<U>> {
         self.0.session.as_ref().ok_or_else(|| {
-            crate::error::fail(format!(
-                "`Auth::{method}` needs a session guard for `{}` and a session, but this request's user came from \
-                 a request guard",
-                std::any::type_name::<U>()
-            ))
+            if self.0.has_request_user {
+                crate::error::fail(format!(
+                    "`Auth::{method}` needs a session guard for `{}` and a session, but this request's user \
+                     came from a request guard",
+                    std::any::type_name::<U>()
+                ))
+            } else {
+                crate::error::fail(format!(
+                    "`Auth::{method}` needs a session guard for `{}` and a session, but this route has no \
+                     session; move it to the `web` group",
+                    std::any::type_name::<U>()
+                ))
+            }
         })
     }
 
